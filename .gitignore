@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Recorded audio files (keep repo lightweight)
+음악/
+*.wav
+*.flac
+*.mp3
+
+# OS
+Thumbs.db
+.DS_Store
