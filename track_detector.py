@@ -35,9 +35,9 @@ class SmartTrackDetector:
         silence_threshold_db: float = -72.0,
         stop_silence_sec: float = 2.5,
         min_gap_sec: float = 1.20,
-        min_track_sec: float = 60.0,
-        lookahead_sec: float = 3.5,
-        novelty_threshold: float = 0.38,
+        min_track_sec: float = 90.0,
+        lookahead_sec: float = 2.5,
+        novelty_threshold: float = 0.24,
     ) -> None:
         self.sr = samplerate
         self.silence_threshold_db = silence_threshold_db
@@ -68,11 +68,21 @@ class SmartTrackDetector:
         self._gap_boundary_frame: Optional[int] = None
         self._in_true_gap = False
 
-        # 12-second rolling history of (mfcc, chroma, rms_db)
-        self._pre_history: deque[tuple[np.ndarray, np.ndarray, float]] = deque(maxlen=48)
+        # 20-second rolling history of (mfcc, chroma, rms_db)
+        self._pre_history: deque[tuple[np.ndarray, np.ndarray, float]] = deque(maxlen=80)
 
-        # Lookahead candidate state for compilation valley/dip transitions
+        # Fade-out trough & recovery state
+        self._in_fade_trough: bool = False
+        self._trough_min_db: float = 0.0
+        self._trough_frame: int = 0
+        self._trough_recovery_streak: int = 0
+        self._trough_ref_db: float = -20.0
+        self._trough_pre_mfcc: Optional[np.ndarray] = None
+        self._trough_pre_chroma: Optional[np.ndarray] = None
+
+        # Lookahead candidate state after recovery
         self._cand_boundary_frame: Optional[int] = None
+        self._cand_drop_db: float = 0.0
         self._cand_pre_mfcc: Optional[np.ndarray] = None
         self._cand_pre_chroma: Optional[np.ndarray] = None
         self._cand_post_feats: list[tuple[np.ndarray, np.ndarray]] = []
@@ -190,7 +200,7 @@ class SmartTrackDetector:
                 if self._cooldown_blocks > 0:
                     self._cooldown_blocks -= 1
 
-                # 2. Lookahead compilation valley/dip detector (only after 60s and relative >=14 dB drop)
+                # 2. Fade-out trough -> volume recovery -> lookahead confirmation
                 if self._cand_boundary_frame is not None:
                     self._cand_post_feats.append((mfcc, chroma))
                     if len(self._cand_post_feats) >= self.lookahead_blocks:
@@ -201,31 +211,57 @@ class SmartTrackDetector:
                         combined = 0.65 * d_mfcc + 0.35 * d_chroma
 
                         cand_elapsed = (self._cand_boundary_frame - self._track_start_frame) / float(self.sr)
+                        # Split if elapsed >= min_track_sec AND (acoustic shift OR deep >=14 dB fade-out)
                         if (
                             cand_elapsed >= self.min_track_sec
-                            and combined >= self.novelty_threshold
+                            and (combined >= self.novelty_threshold or self._cand_drop_db >= 14.0)
                             and event is None
                         ):
                             event = DetectionEvent("SPLIT_NEW_SONG", self._cand_boundary_frame)
 
                         self._cand_boundary_frame = None
+                        self._cand_drop_db = 0.0
                         self._cand_pre_mfcc = None
                         self._cand_pre_chroma = None
                         self._cand_post_feats.clear()
                         self._cooldown_blocks = 24  # 6s cooldown
+                elif self._in_fade_trough:
+                    # Keep tracking down to the absolute quietest point of the fade-out
+                    if rms_db <= self._trough_min_db:
+                        self._trough_min_db = rms_db
+                        self._trough_frame = block_end_frame
+                        self._trough_recovery_streak = 0
+                    # Require sustained recovery (+7.5 dB above trough for 0.5s) so reverb blips don't cut early
+                    elif rms_db >= self._trough_min_db + 7.5:
+                        self._trough_recovery_streak += 1
+                        if self._trough_recovery_streak >= 2:
+                            self._cand_boundary_frame = self._trough_frame
+                            self._cand_drop_db = self._trough_ref_db - self._trough_min_db
+                            self._cand_pre_mfcc = self._trough_pre_mfcc
+                            self._cand_pre_chroma = self._trough_pre_chroma
+                            self._cand_post_feats = [(mfcc, chroma)]
+                            self._in_fade_trough = False
+                            self._trough_recovery_streak = 0
+                    else:
+                        self._trough_recovery_streak = 0
                 else:
-                    # Trigger candidate ONLY on a real relative drop (>= 14 dB below 12s avg)
+                    # Detect start of fade-out: compare against 75th-percentile loudness of [-20s..-4s]
                     if (
                         len(self._pre_history) >= 32
                         and track_elapsed_sec >= self.min_track_sec
                         and self._cooldown_blocks == 0
                     ):
-                        avg_rms_db = float(np.mean([x[2] for x in self._pre_history]))
-                        if (avg_rms_db - rms_db) >= 14.0:
-                            self._cand_boundary_frame = self._total_frames
-                            self._cand_pre_mfcc = np.mean([x[0] for x in self._pre_history], axis=0)
-                            self._cand_pre_chroma = np.mean([x[1] for x in self._pre_history], axis=0)
-                            self._cand_post_feats = []
+                        hist_list = list(self._pre_history)
+                        ref_slice = hist_list[:-16] if len(hist_list) > 24 else hist_list
+                        ref_db = float(np.percentile([x[2] for x in ref_slice], 75))
+                        if (ref_db - rms_db) >= 11.0:
+                            self._in_fade_trough = True
+                            self._trough_min_db = rms_db
+                            self._trough_frame = block_end_frame
+                            self._trough_recovery_streak = 0
+                            self._trough_ref_db = ref_db
+                            self._trough_pre_mfcc = np.mean([x[0] for x in ref_slice], axis=0)
+                            self._trough_pre_chroma = np.mean([x[1] for x in ref_slice], axis=0)
 
                 self._pre_history.append((mfcc, chroma, rms_db))
 

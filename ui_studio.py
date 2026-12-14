@@ -11,6 +11,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from pathlib import Path
 from typing import Optional
 
+from PIL import Image, ImageTk
+
 from audio_engine import AudioDevice, AudioEngine
 from editor_dialog import SegmentEditorDialog
 
@@ -66,13 +68,83 @@ def _format_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
+class StudioCheckbutton(tk.Frame):
+    """Large, high-visibility 20x20 custom checkbox for dark studio UI."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        text: str,
+        variable: tk.BooleanVar,
+        command=None,
+        bg: str = BG_CARD,
+        fg: str = TEXT_PRIMARY,
+        font=FONT_MAIN,
+    ) -> None:
+        super().__init__(parent, bg=bg, cursor="hand2")
+        self._var = variable
+        self._cmd = command
+        self._bg = bg
+
+        self._box = tk.Canvas(
+            self,
+            width=20,
+            height=20,
+            bg=bg,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self._box.pack(side="left", padx=(0, 8))
+
+        self._lbl = tk.Label(
+            self,
+            text=text,
+            font=font,
+            bg=bg,
+            fg=fg,
+            cursor="hand2",
+        )
+        self._lbl.pack(side="left")
+
+        for w in (self, self._box, self._lbl):
+            w.bind("<Button-1>", self._toggle)
+
+        self._var.trace_add("write", lambda *_: self._draw())
+        self._draw()
+
+    def _toggle(self, _event=None) -> None:
+        self._var.set(not self._var.get())
+        if self._cmd:
+            self._cmd()
+
+    def _draw(self) -> None:
+        c = self._box
+        c.delete("all")
+        checked = self._var.get()
+        if checked:
+            c.create_rectangle(1, 1, 19, 19, fill=ACCENT_BLUE, outline=ACCENT_BLUE, width=2)
+            c.create_line(5, 10, 9, 14, fill="#0B1120", width=2.4, capstyle="round")
+            c.create_line(9, 14, 15, 6, fill="#0B1120", width=2.4, capstyle="round")
+        else:
+            c.create_rectangle(1, 1, 19, 19, fill=BG_INPUT, outline="#64748B", width=2)
+
+
 class PureLoopStudioApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PureLoop Studio — 무손실 시스템 사운드 녹음")
-        self.root.geometry("560x880")
-        self.root.minsize(540, 820)
+        self.root.geometry("600x920")
+        self.root.minsize(590, 860)
         self.root.configure(bg=BG_ROOT)
+        icon_path = Path(__file__).resolve().parent / "pureloop.ico"
+        if icon_path.exists():
+            try:
+                self.root.iconbitmap(default=str(icon_path))
+                ico_img = Image.open(icon_path).resize((64, 64), Image.LANCZOS)
+                self._app_icon_photo = ImageTk.PhotoImage(ico_img)
+                self.root.iconphoto(True, self._app_icon_photo)
+            except Exception:
+                pass
 
         self.engine = AudioEngine()
         self.devices: list[AudioDevice] = []
@@ -81,9 +153,12 @@ class PureLoopStudioApp:
 
         self._silence_var = tk.BooleanVar(value=self.engine.config.silence_auto_pause)
         self._auto_save_var = tk.BooleanVar(value=self.engine.config.auto_save_on_silence)
+        self._min_90s_var = tk.BooleanVar(value=self.engine.config.min_track_90s)
+        self._use_media_var = tk.BooleanVar(value=self.engine.config.use_media_title)
         self._discard_abort_var = tk.BooleanVar(value=self.engine.config.discard_on_abort)
-        self._filename_var = tk.StringVar(value=self.engine.config.filename_prefix)
+        self._filename_var = tk.StringVar(value="")
         self._filename_var.trace_add("write", self._on_filename_changed)
+        self._filename_placeholder = "자동 (Edge 제목)"
         self._device_var = tk.StringVar()
 
         self._setup_ttk_styles()
@@ -235,86 +310,84 @@ class PureLoopStudioApp:
         opt_row = tk.Frame(source_card, bg=BG_CARD)
         opt_row.pack(fill="x", pady=(10, 0))
 
-        silence_chk = tk.Checkbutton(
+        StudioCheckbutton(
             opt_row,
             text="🔇 무음 자동 일시정지 (소리 멈추면 대기)",
             variable=self._silence_var,
             command=self._on_silence_toggle,
-            font=FONT_SMALL,
-            bg=BG_CARD,
-            fg=TEXT_SECONDARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TEXT_PRIMARY,
-            cursor="hand2",
-        )
-        silence_chk.pack(side="left")
+        ).pack(side="left")
 
-        # Row 2: Filename prefix (sequence) + Auto-save on silence
+        # Row 2: Filename prefix (sequence) + Auto-save on silence / fade-out
         opt_row2 = tk.Frame(source_card, bg=BG_CARD)
-        opt_row2.pack(fill="x", pady=(6, 0))
+        opt_row2.pack(fill="x", pady=(8, 0))
 
         tk.Label(
             opt_row2,
             text="파일명",
-            font=FONT_SMALL,
+            font=FONT_MAIN,
             bg=BG_CARD,
             fg=TEXT_PRIMARY,
-        ).pack(side="left", padx=(4, 6))
+        ).pack(side="left", padx=(2, 6))
 
-        filename_entry = tk.Entry(
+        self.filename_entry = tk.Entry(
             opt_row2,
             textvariable=self._filename_var,
-            width=10,
-            font=FONT_SMALL,
+            width=14,
+            font=FONT_MAIN,
             bg=BG_INPUT,
-            fg=TEXT_PRIMARY,
+            fg=TEXT_MUTED,
             insertbackground=TEXT_PRIMARY,
             relief="flat",
         )
-        filename_entry.pack(side="left", ipady=2)
+        self.filename_entry.pack(side="left", ipady=2)
+        self.filename_entry.bind("<FocusIn>", self._on_filename_focus_in)
+        self.filename_entry.bind("<FocusOut>", self._on_filename_focus_out)
+        self.filename_entry.bind("<KeyRelease>", self._on_filename_typed)
+        self._sync_filename_placeholder()
 
         tk.Label(
             opt_row2,
-            text="_001",
-            font=("Consolas", 8),
+            text="_1",
+            font=("Consolas", 9),
             bg=BG_CARD,
             fg=TEXT_MUTED,
-        ).pack(side="left", padx=(4, 10))
+        ).pack(side="left", padx=(4, 12))
 
-        auto_save_chk = tk.Checkbutton(
+        StudioCheckbutton(
             opt_row2,
-            text="자동 저장 (무음/AI 곡전환)",
+            text="자동 저장 (무음/페이드/AI 곡전환)",
             variable=self._auto_save_var,
             command=self._on_auto_save_toggle,
-            font=FONT_SMALL,
-            bg=BG_CARD,
-            fg=TEXT_SECONDARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TEXT_PRIMARY,
-            cursor="hand2",
-        )
-        auto_save_chk.pack(side="left")
+        ).pack(side="left")
 
-        # Row 3: Discard on abort
+        # Row 3: Use media title as filename + Min 1m30s split guard
         opt_row3 = tk.Frame(source_card, bg=BG_CARD)
-        opt_row3.pack(fill="x", pady=(4, 0))
+        opt_row3.pack(fill="x", pady=(7, 0))
 
-        discard_chk = tk.Checkbutton(
+        StudioCheckbutton(
             opt_row3,
+            text="재생 제목으로 저장",
+            variable=self._use_media_var,
+            command=self._on_use_media_toggle,
+        ).pack(side="left", padx=(0, 14))
+
+        StudioCheckbutton(
+            opt_row3,
+            text="최소 1분 30초 이상일 때만 곡 분리",
+            variable=self._min_90s_var,
+            command=self._on_min_90s_toggle,
+        ).pack(side="left")
+
+        # Row 4: Discard on abort
+        opt_row4 = tk.Frame(source_card, bg=BG_CARD)
+        opt_row4.pack(fill="x", pady=(7, 0))
+
+        StudioCheckbutton(
+            opt_row4,
             text="중단시 해당 곡 저장 안함",
             variable=self._discard_abort_var,
             command=self._on_discard_abort_toggle,
-            font=FONT_SMALL,
-            bg=BG_CARD,
-            fg=TEXT_SECONDARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_CARD,
-            activeforeground=TEXT_PRIMARY,
-            cursor="hand2",
-        )
-        discard_chk.pack(side="left")
+        ).pack(side="left")
 
         # 3. Live Studio Visualizer Card (Waveform + L/R Meters)
         viz_card = tk.Frame(
@@ -653,11 +726,56 @@ class PureLoopStudioApp:
     def _on_auto_save_toggle(self) -> None:
         self.engine.config.auto_save_on_silence = self._auto_save_var.get()
 
+    def _on_min_90s_toggle(self) -> None:
+        self.engine.set_min_track_90s(self._min_90s_var.get())
+
+    def _sync_filename_placeholder(self) -> None:
+        val = self._filename_var.get()
+        if not val and self._use_media_var.get():
+            self._filename_var.set(self._filename_placeholder)
+            self.filename_entry.config(fg=TEXT_MUTED)
+        elif val == self._filename_placeholder:
+            self.filename_entry.config(fg=TEXT_MUTED)
+        else:
+            self.filename_entry.config(fg=TEXT_PRIMARY)
+
+    def _on_filename_focus_in(self, _event=None) -> None:
+        if self._filename_var.get() == self._filename_placeholder:
+            self._filename_var.set("")
+            self.filename_entry.config(fg=TEXT_PRIMARY)
+
+    def _on_filename_focus_out(self, _event=None) -> None:
+        self._sync_filename_placeholder()
+
+    def _on_use_media_toggle(self) -> None:
+        enabled = self._use_media_var.get()
+        self.engine.config.use_media_title = enabled
+        if enabled:
+            if self._filename_var.get() == self._filename_placeholder:
+                return
+            self._filename_var.set("")
+            self._sync_filename_placeholder()
+        else:
+            if self._filename_var.get() == self._filename_placeholder:
+                self._filename_var.set("")
+            self.filename_entry.config(fg=TEXT_PRIMARY)
+
+    def _on_filename_typed(self, _event=None) -> None:
+        val = self._filename_var.get()
+        if val and val != self._filename_placeholder and self._use_media_var.get():
+            self._use_media_var.set(False)
+            self.engine.config.use_media_title = False
+            self.filename_entry.config(fg=TEXT_PRIMARY)
+
     def _on_discard_abort_toggle(self) -> None:
         self.engine.config.discard_on_abort = self._discard_abort_var.get()
 
     def _on_filename_changed(self, *_args) -> None:
-        self.engine.config.filename_prefix = self._filename_var.get()
+        val = self._filename_var.get()
+        if val == self._filename_placeholder:
+            self.engine.config.filename_prefix = ""
+        else:
+            self.engine.config.filename_prefix = val
 
     def _abort_recording(self) -> None:
         if self.engine.config.discard_on_abort:
